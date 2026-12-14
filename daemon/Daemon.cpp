@@ -29,7 +29,10 @@ static void handle_global(void *data, struct wl_registry *registry,
 }
 
 static void handle_global_remove(void *data, struct wl_registry *registry,
-                                 uint32_t name) {}
+                                 uint32_t name) {
+  auto daemon = static_cast<Daemon *>(data);
+  daemon->removeGlobal(name);
+}
 
 static const struct wl_registry_listener registry_listener = {
     .global = handle_global,
@@ -60,6 +63,17 @@ void Daemon::initWayland() {
   ensureGlobals();
 }
 
+void Daemon::removeGlobal(uint32_t name) {
+  std::erase_if(m_monitors, [name](const auto &monitor) {
+    return monitor->m_waylandName == name;
+  });
+}
+
+void Daemon::removeMonitor(Monitor *monitor) {
+  std::erase_if(m_monitors,
+                [monitor](const auto &m) { return m.get() == monitor; });
+}
+
 void Daemon::bindGlobal(struct wl_registry *registry, uint32_t name,
                         const char *interface, uint32_t version) {
   if (std::strcmp(interface, wl_compositor_interface.name) == 0) {
@@ -77,7 +91,7 @@ void Daemon::bindGlobal(struct wl_registry *registry, uint32_t name,
   if (std::strcmp(interface, wl_output_interface.name) == 0) {
     auto wl_output = static_cast<struct wl_output *>(
         wl_registry_bind(registry, name, &wl_output_interface, 4));
-    auto monitor = std::make_unique<Monitor>(wl_output, *this);
+    auto monitor = std::make_unique<Monitor>(wl_output, name, *this);
     m_monitors.push_back(std::move(monitor));
   }
   if (std::strcmp(interface, wp_fractional_scale_manager_v1_interface.name) ==
@@ -201,11 +215,13 @@ void Daemon::createEGL() {
       eglGetProcAddress("glGenVertexArrays"));
   glBindVertexArray = reinterpret_cast<PFNGLBINDVERTEXARRAYPROC>(
       eglGetProcAddress("glBindVertexArray"));
+  glDeleteVertexArrays = reinterpret_cast<PFNGLDELETEVERTEXARRAYSPROC>(
+      eglGetProcAddress("glDeleteVertexArrays"));
   glCopyImageSubData = reinterpret_cast<PFNGLCOPYIMAGESUBDATAPROC>(
       eglGetProcAddress("glCopyImageSubData"));
   if (!eglCreateImageKHR || !eglDestroyImageKHR ||
       !glEGLImageTargetTexture2DOES || !glBindVertexArray ||
-      !glGenVertexArrays || !glCopyImageSubData) {
+      !glGenVertexArrays || !glDeleteVertexArrays || !glCopyImageSubData) {
     throw std::runtime_error("Missing GL procs");
   }
 }
