@@ -43,6 +43,7 @@ void IPC::serverAccept(Daemon &daemon) {
       "Hardware decoding is unavailable, cannot proceed"; // maybe we can,
                                                           // we'll find out
   char no_history[] = "No wallpaper previously set on this monitor";
+  char no_monitor[] = "Could not find required monitor";
   char success_message[] = "Img sent to daemon!";
   if (bytes > 0) {
     auto message = DeserializeMessage(buffer, bytes);
@@ -59,8 +60,12 @@ void IPC::serverAccept(Daemon &daemon) {
       auto mes = std::get<SetWallpaperMessage>(message);
 
       auto monitor = daemonFindMonitor(daemon, mes.monitor);
+      if (monitor == nullptr) {
+        write(client, no_monitor, std::strlen(no_monitor));
+        close(client);
+        return;
+      }
       auto error = monitor->setWallpaper(mes.imgPath, mes.transition);
-
 
       if (error == BadVideo) {
         write(client, bad_video_message, std::strlen(bad_video_message));
@@ -73,11 +78,16 @@ void IPC::serverAccept(Daemon &daemon) {
       }
     } else if (std::holds_alternative<PlayPauseMessage>(message)) {
       auto mes = std::get<PlayPauseMessage>(message);
-      auto monitor = daemonFindMonitor(daemon, mes.monitor);
-      monitor->setPlayPause(mes.play);
+      if (auto *monitor = daemonFindMonitor(daemon, mes.monitor))
+        monitor->setPlayPause(mes.play);
     } else if (std::holds_alternative<RestoreMessage>(message)) {
       auto mes = std::get<RestoreMessage>(message);
       auto monitor = daemonFindMonitor(daemon, mes.monitor);
+      if (monitor == nullptr) {
+        write(client, no_monitor, std::strlen(no_monitor));
+        close(client);
+        return;
+      }
       auto error = monitor->restoreWallpaper();
       if (error == BadVideo) {
         write(client, bad_video_message, std::strlen(bad_video_message));
@@ -98,13 +108,10 @@ void IPC::serverAccept(Daemon &daemon) {
 
 Monitor *IPC::daemonFindMonitor(Daemon &daemon,
                                 const std::optional<std::string> &monitorName) {
-  if (!monitorName.has_value()) {
-    return daemon.m_monitors.empty() ? nullptr
-                                     : daemon.m_monitors.front().get();
-  }
-
   for (auto &monitor : daemon.m_monitors) {
-    if (monitor->m_name == *monitorName) {
+    if (!monitor->m_glSetup)
+      continue;
+    if (!monitorName.has_value() || monitor->m_name == *monitorName) {
       return monitor.get();
     }
   }

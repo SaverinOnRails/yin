@@ -75,10 +75,8 @@ static const struct wl_output_listener output_listener = {
 };
 
 static void frame_done(void *data, wl_callback *callback, uint32_t) {
-  auto cbData = static_cast<FrameCallbackData *>(data);
-  wl_callback_destroy(callback);
-  cbData->monitor->onFrame(cbData->scheduledID);
-  delete cbData;
+  auto monitor = static_cast<Monitor *>(data);
+  monitor->onFrame();
 }
 
 static const struct wl_callback_listener frame_listener = {
@@ -106,16 +104,59 @@ static void layer_surface_configure(void *data,
   monitor->resizeEGL();
   if (monitor->m_glSetup == false) {
     monitor->setupGl();
+    monitor->resumeWallpaper();
   }
   // monitor->createAndAttachBuffer();
 }
 
 static void layer_surface_closed(void *data,
-                                 struct zwlr_layer_surface_v1 *surface) {}
-Monitor::Monitor(wl_output *output, Daemon &daemon)
-    : m_daemon(daemon), m_waylandOutput(output) {
+                                 struct zwlr_layer_surface_v1 *surface) {
+  auto monitor = static_cast<Monitor *>(data);
+  monitor->onClosed();
+}
+Monitor::Monitor(wl_output *output, u32 waylandName, Daemon &daemon)
+    : m_waylandName(waylandName), m_daemon(daemon), m_waylandOutput(output) {
   setListener();
 }
+
+Monitor::~Monitor() {
+  cancelFrame();
+  if (m_glSetup &&
+      eglMakeCurrent(m_daemon.m_eglDisplay, m_eglSurface, m_eglSurface,
+                     m_daemon.m_eglContext) == EGL_TRUE) {
+    glDeleteTextures(2, m_textures);
+    glDeleteTextures(2, m_toTextures);
+    glDeleteBuffers(1, &m_VBO);
+    glDeleteBuffers(1, &m_EBO);
+    m_daemon.glDeleteVertexArrays(1, &m_VAO);
+    glDeleteProgram(m_glShaderProgram);
+    for (const auto &[name, program] : m_transitionShaderPrograms)
+      glDeleteProgram(program);
+  }
+  for (auto image : m_eglImages) {
+    if (image != EGL_NO_IMAGE)
+      m_daemon.eglDestroyImageKHR(m_daemon.m_eglDisplay, image);
+  }
+  if (m_eglSurface != EGL_NO_SURFACE) {
+    eglMakeCurrent(m_daemon.m_eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                   EGL_NO_CONTEXT);
+    eglDestroySurface(m_daemon.m_eglDisplay, m_eglSurface);
+  }
+  if (m_eglWindow != nullptr)
+    wl_egl_window_destroy(m_eglWindow);
+  if (m_viewport != nullptr)
+    wp_viewport_destroy(m_viewport);
+  if (m_fractionalScale != nullptr)
+    wp_fractional_scale_v1_destroy(m_fractionalScale);
+  if (m_layerSurface != nullptr)
+    zwlr_layer_surface_v1_destroy(m_layerSurface);
+  if (m_waylandSurface != nullptr)
+    wl_surface_destroy(m_waylandSurface);
+  wl_output_release(m_waylandOutput);
+}
+
+void Monitor::onClosed() { m_daemon.removeMonitor(this); }
+
 static const struct zwlr_layer_surface_v1_listener layer_surface_listener = {
     .configure = layer_surface_configure,
     .closed = layer_surface_closed,
@@ -640,7 +681,7 @@ Monitor::setWallpaper(std::string img_path,
                                  m_daemon.m_hardwareAccelerationBackend);
   if (error == Success) {
     m_nextVideoFrame = std::chrono::steady_clock::now();
-    m_wallpaperID++;
+    m_daemon.m_wallpaperStates[m_name] = {img_path, true};
     // write to history file
     auto file_path = historyFile();
     std::ofstream cachefile(file_path);
@@ -655,14 +696,21 @@ Monitor::setWallpaper(std::string img_path,
 }
 
 void Monitor::nextFrame() {
-  auto *cb = wl_surface_frame(m_waylandSurface);
-  auto cbData = new FrameCallbackData{this, m_wallpaperID};
-  wl_callback_add_listener(cb, &frame_listener, cbData);
+  cancelFrame();
+  m_frameCallback = wl_surface_frame(m_waylandSurface);
+  wl_callback_add_listener(m_frameCallback, &frame_listener, this);
   wl_surface_commit(m_waylandSurface);
 }
 
-void Monitor::onFrame(u32 scheduledID) {
-  if (scheduledID != m_wallpaperID || m_wallpaper == nullptr)
+void Monitor::cancelFrame() {
+  if (m_frameCallback != nullptr)
+    wl_callback_destroy(m_frameCallback);
+  m_frameCallback = nullptr;
+}
+
+void Monitor::onFrame() {
+  cancelFrame();
+  if (m_wallpaper == nullptr)
     return;
   auto now = std::chrono::steady_clock::now();
   auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -727,14 +775,12 @@ void Monitor::setupGl() {
   m_daemon.glBindVertexArray(VAO);
   m_VAO = VAO;
 
-  u32 VBO;
-  glGenBuffers(1, &VBO);
-  glBindBuffer(GL_ARRAY_BUFFER, VBO);
+  glGenBuffers(1, &m_VBO);
+  glBindBuffer(GL_ARRAY_BUFFER, m_VBO);
   glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
 
-  u32 EBO;
-  glGenBuffers(1, &EBO);
-  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO);
+  glGenBuffers(1, &m_EBO);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_EBO);
   glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices,
                GL_STATIC_DRAW);
 
@@ -835,13 +881,26 @@ void Monitor::compileTransitionShaders(u32 vertexShader) {
 }
 
 void Monitor::setPlayPause(bool play) {
+  if (m_wallpaper == nullptr)
+    return;
   if (play && !m_wallpaperPlaying) {
     m_nextVideoFrame =
         std::chrono::steady_clock::now() + m_wallpaper->m_frameDuration;
     nextFrame();
   }
   m_wallpaperPlaying = play;
+  m_daemon.m_wallpaperStates[m_name].m_playing = play;
 }
+
+void Monitor::resumeWallpaper() {
+  auto it = m_daemon.m_wallpaperStates.find(m_name);
+  if (it == m_daemon.m_wallpaperStates.end())
+    return;
+  auto state = it->second;
+  if (setWallpaper(state.m_path, std::nullopt) == Success)
+    setPlayPause(state.m_playing);
+}
+
 WallpaperBindError Monitor::restoreWallpaper() {
   auto history_file = historyFile();
   if (!std::filesystem::exists(history_file)) {

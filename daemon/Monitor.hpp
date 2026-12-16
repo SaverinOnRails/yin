@@ -27,7 +27,8 @@ struct TransitionState {
 
 class Monitor {
 public:
-  Monitor(wl_output *output, Daemon &daemon);
+  Monitor(wl_output *output, u32 waylandName, Daemon &daemon);
+  ~Monitor();
   void setListener();
   void setName(const char *name);
   void createLayerSurface();
@@ -45,12 +46,14 @@ public:
   WallpaperBindError setWallpaper(std::string img_path,
                                   std::optional<std::string> transition);
   WallpaperBindError restoreWallpaper();
+  void resumeWallpaper();
   void setupGl();
-  void onFrame(u32 scheduledID);
+  void onFrame();
+  void onClosed();
   void onScaleChanged();
   bool m_glSetup = false;
   void setPlayPause(bool play);
-  u32 m_wallpaperID = 0;
+  u32 m_waylandName;
 
 private:
   wl_surface *m_waylandSurface = nullptr;
@@ -59,11 +62,12 @@ private:
   wp_fractional_scale_v1 *m_fractionalScale = nullptr;
   wp_viewport *m_viewport = nullptr;
   wl_output *m_waylandOutput = nullptr;
-  u32 m_waylandName;
+  wl_callback *m_frameCallback = nullptr;
   wl_egl_window *m_eglWindow = nullptr;
   EGLSurface m_eglSurface = EGL_NO_SURFACE;
   std::unique_ptr<Wallpaper> m_wallpaper = nullptr;
   void nextFrame();
+  void cancelFrame();
   bool m_wallpaperPlaying = true; // this just means not paused
   void setBufferSize();
   std::filesystem::path historyFile();
@@ -74,7 +78,9 @@ private:
   GLuint m_textures[2]{};    // current display texture
   GLuint m_toTextures[2]{};  // textures we are transitioning to
   EGLImage m_eglImages[2]{}; // this is used for VAAPI ONLY
-  u32 m_VAO;
+  u32 m_VAO = 0;
+  u32 m_VBO = 0;
+  u32 m_EBO = 0;
 
   // Shader programs
   GLuint m_glShaderProgram{};
@@ -99,9 +105,4 @@ private:
   std::vector<u8> m_hostUV;
   float m_lastTextCoordScaleX = 1.0;
   float m_lastTextCoordScaleY = 1.0;
-};
-
-struct FrameCallbackData {
-  Monitor *monitor;
-  uint64_t scheduledID;
 };
